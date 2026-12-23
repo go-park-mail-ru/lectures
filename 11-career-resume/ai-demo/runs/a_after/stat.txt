@@ -1,0 +1,11 @@
+ README.md                                          |   3 +-
+ docs/specs/0002-change-password.md                 |  29 +++--
+ internal/auth/delivery/http/handlers.go            |  41 ++++++
+ internal/auth/delivery/http/handlers_test.go       | 118 +++++++++++++++++
+ internal/auth/interfaces.go                        |   9 ++
+ internal/auth/mocks/mocks.go                       |  28 ++++
+ internal/auth/repo/postgres/repo.go                |  30 +++++
+ .../auth/repo/postgres/repo_integration_test.go    | 141 +++++++++++++++++++++
+ internal/auth/usecase/usecase.go                   |  40 ++++++
+ internal/auth/usecase/usecase_test.go              |  84 ++++++++++++
+ 10 files changed, 514 insertions(+), 9 deletions(-)

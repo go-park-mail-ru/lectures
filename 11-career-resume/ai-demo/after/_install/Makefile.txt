@@ -1,0 +1,44 @@
+.PHONY: run generate fmt lint test test-integration cover check db-up db-down
+
+DATABASE_URL      ?= postgres://authdemo:authdemo@localhost:5432/authdemo?sslmode=disable
+TEST_DATABASE_URL ?= $(DATABASE_URL)
+COVER_MIN         ?= 60
+
+run:
+	DATABASE_URL="$(DATABASE_URL)" go run ./cmd/app
+
+# Моки генерируются из internal/auth/interfaces.go. Руками mocks/ не править.
+generate:
+	go generate ./...
+
+fmt:
+	gofmt -w .
+
+lint:
+	@test -z "$$(gofmt -l .)" || (echo "gofmt: файлы не отформатированы, запусти make fmt" && gofmt -l . && exit 1)
+	go vet ./...
+	golangci-lint run
+
+test:
+	go test -race -count=1 ./...
+
+# Интеграционные тесты репозитория. Без базы падает, а не молча пропускает тесты.
+test-integration:
+	@pg_isready -d "$(TEST_DATABASE_URL)" >/dev/null 2>&1 || (echo "PostgreSQL недоступна: make db-up" && exit 1)
+	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" go test -race -count=1 -v ./internal/auth/repo/...
+
+# Покрытие без сгенерированных моков и без main; падает, если ниже COVER_MIN.
+cover:
+	go test -count=1 -coverpkg=./internal/... -coverprofile=cover.out.tmp ./...
+	grep -v -e '/mocks/' -e '/cmd/' cover.out.tmp > cover.out
+	@go tool cover -func=cover.out | tail -1
+	@go tool cover -func=cover.out | awk -v min=$(COVER_MIN) '/^total:/ { sub("%","",$$3); if ($$3+0 < min) { print "coverage " $$3 "% < " min "%"; exit 1 } }'
+
+# Одна команда «готово»: её запускают и человек, и агент, и CI.
+check: lint test cover
+
+db-up:
+	docker compose up -d postgres
+
+db-down:
+	docker compose down

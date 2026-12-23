@@ -1,0 +1,14 @@
+version: "2"
+
+linters:
+  enable:
+    - gosec       # SQL через Sprintf, слабый random, утечки секретов
+    - bodyclose
+    - errorlint   # сравнение ошибок через errors.Is/As
+    - noctx       # HTTP-запросы без context
+  exclusions:
+    paths:
+      - mocks/
+    rules:
+      - path: _test\.go
+        linters: [gosec, noctx]
