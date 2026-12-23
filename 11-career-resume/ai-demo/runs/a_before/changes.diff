@@ -1,0 +1,482 @@
+diff --git a/README.md b/README.md
+index e383d64..b27710a 100644
+--- a/README.md
++++ b/README.md
+@@ -16,6 +16,9 @@ make run
+ - `POST /api/v1/auth/login` — вход
+ - `POST /api/v1/auth/logout` — выход
+ - `GET /api/v1/auth/me` — текущий пользователь
++- `POST /api/v1/auth/password` — смена пароля (нужна сессия). Тело: `{"old_password": "...", "new_password": "..."}`.
++  Ответы: `204` — пароль изменён, текущая сессия остаётся, все остальные сессии пользователя завершаются;
++  `400` — новый пароль не 8–72 байта или совпадает со старым; `401` — нет сессии; `403` — неверный текущий пароль.
+ 
+ ## Тесты
+ 
+diff --git a/internal/auth/delivery/http/handlers.go b/internal/auth/delivery/http/handlers.go
+index c19eec1..6ac19b8 100644
+--- a/internal/auth/delivery/http/handlers.go
++++ b/internal/auth/delivery/http/handlers.go
+@@ -28,6 +28,7 @@ func (h *Handler) Register(mux *http.ServeMux, requireAuth func(http.Handler) ht
+ 	mux.HandleFunc("POST /api/v1/auth/login", h.LogIn)
+ 	mux.HandleFunc("POST /api/v1/auth/logout", h.LogOut)
+ 	mux.Handle("GET /api/v1/auth/me", requireAuth(http.HandlerFunc(h.Me)))
++	mux.Handle("POST /api/v1/auth/password", requireAuth(http.HandlerFunc(h.ChangePassword)))
+ }
+ 
+ type credentialsRequest struct {
+@@ -35,6 +36,11 @@ type credentialsRequest struct {
+ 	Password string `json:"password"`
+ }
+ 
++type changePasswordRequest struct {
++	OldPassword string `json:"old_password"`
++	NewPassword string `json:"new_password"`
++}
++
+ // userResponse — то, что видит клиент. Отдельная структура, чтобы хэш пароля не утёк.
+ type userResponse struct {
+ 	ID    int64  `json:"id"`
+@@ -109,6 +115,40 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
+ 	httpjson.Write(w, r, http.StatusOK, toResponse(user))
+ }
+ 
++// ChangePassword меняет пароль. Текущая сессия остаётся, остальные сессии пользователя завершаются.
++func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
++	user, ok := ctxutil.User(r.Context())
++	if !ok {
++		httpjson.Error(w, r, http.StatusUnauthorized, "unauthorized")
++		return
++	}
++	c, err := r.Cookie(SessionCookie) // middleware.Auth уже проверил, что она есть и валидна
++	if err != nil {
++		httpjson.Error(w, r, http.StatusUnauthorized, "unauthorized")
++		return
++	}
++	var req changePasswordRequest
++	if !httpjson.Decode(w, r, &req) {
++		return
++	}
++	err = h.uc.ChangePassword(r.Context(), user.ID, c.Value, req.OldPassword, req.NewPassword)
++	switch {
++	case errors.Is(err, auth.ErrInvalidPassword), errors.Is(err, auth.ErrSamePassword):
++		httpjson.Error(w, r, http.StatusBadRequest, err.Error())
++		return
++	case errors.Is(err, auth.ErrWrongPassword):
++		httpjson.Error(w, r, http.StatusForbidden, err.Error())
++		return
++	case errors.Is(err, auth.ErrNoSession):
++		httpjson.Error(w, r, http.StatusUnauthorized, "unauthorized")
++		return
++	case err != nil:
++		h.internal(w, r, "change password", err)
++		return
++	}
++	w.WriteHeader(http.StatusNoContent)
++}
++
+ func (h *Handler) setSession(w http.ResponseWriter, s models.Session) {
+ 	//nolint:gosec // Secure задаётся через COOKIE_SECURE: локально http, на проде true
+ 	http.SetCookie(w, &http.Cookie{
+diff --git a/internal/auth/delivery/http/handlers_test.go b/internal/auth/delivery/http/handlers_test.go
+index 443ac9c..3531cd8 100644
+--- a/internal/auth/delivery/http/handlers_test.go
++++ b/internal/auth/delivery/http/handlers_test.go
+@@ -164,6 +164,108 @@ func TestLogOut(t *testing.T) {
+ 	}
+ }
+ 
++func TestChangePassword(t *testing.T) {
++	const path = "/api/v1/auth/password"
++	cookie := &http.Cookie{Name: authhttp.SessionCookie, Value: "sid"}
++	authed := func(uc *mocks.MockUsecase) {
++		uc.EXPECT().UserBySession(gomock.Any(), "sid").Return(models.User{ID: 7, Login: "vasya"}, nil)
++	}
++
++	tests := []struct {
++		name       string
++		body       string
++		noCookie   bool
++		setup      func(uc *mocks.MockUsecase)
++		wantStatus int
++	}{
++		{
++			name: "ok",
++			body: `{"old_password":"password1","new_password":"password2"}`,
++			setup: func(uc *mocks.MockUsecase) {
++				authed(uc)
++				uc.EXPECT().ChangePassword(gomock.Any(), int64(7), "sid", "password1", "password2").Return(nil)
++			},
++			wantStatus: http.StatusNoContent,
++		},
++		{
++			name:       "no cookie",
++			body:       `{"old_password":"password1","new_password":"password2"}`,
++			noCookie:   true,
++			wantStatus: http.StatusUnauthorized,
++		},
++		{
++			name: "expired session",
++			body: `{"old_password":"password1","new_password":"password2"}`,
++			setup: func(uc *mocks.MockUsecase) {
++				uc.EXPECT().UserBySession(gomock.Any(), "sid").Return(models.User{}, auth.ErrNoSession)
++			},
++			wantStatus: http.StatusUnauthorized,
++		},
++		{
++			name:       "unknown field",
++			body:       `{"old_password":"password1","new_password":"password2","login":"petya"}`,
++			setup:      authed,
++			wantStatus: http.StatusBadRequest,
++		},
++		{
++			name: "invalid new password",
++			body: `{"old_password":"password1","new_password":"1"}`,
++			setup: func(uc *mocks.MockUsecase) {
++				authed(uc)
++				uc.EXPECT().ChangePassword(gomock.Any(), int64(7), "sid", "password1", "1").Return(auth.ErrInvalidPassword)
++			},
++			wantStatus: http.StatusBadRequest,
++		},
++		{
++			name: "same password",
++			body: `{"old_password":"password1","new_password":"password1"}`,
++			setup: func(uc *mocks.MockUsecase) {
++				authed(uc)
++				uc.EXPECT().ChangePassword(gomock.Any(), int64(7), "sid", "password1", "password1").Return(auth.ErrSamePassword)
++			},
++			wantStatus: http.StatusBadRequest,
++		},
++		{
++			name: "wrong old password",
++			body: `{"old_password":"bad","new_password":"password2"}`,
++			setup: func(uc *mocks.MockUsecase) {
++				authed(uc)
++				uc.EXPECT().ChangePassword(gomock.Any(), int64(7), "sid", "bad", "password2").Return(auth.ErrWrongPassword)
++			},
++			wantStatus: http.StatusForbidden,
++		},
++		{
++			name: "internal error is hidden",
++			body: `{"old_password":"password1","new_password":"password2"}`,
++			setup: func(uc *mocks.MockUsecase) {
++				authed(uc)
++				uc.EXPECT().ChangePassword(gomock.Any(), int64(7), "sid", "password1", "password2").
++					Return(errors.New(`pq: relation "users" does not exist`))
++			},
++			wantStatus: http.StatusInternalServerError,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			h, uc := newServer(t)
++			if tt.setup != nil {
++				tt.setup(uc)
++			}
++			var cookies []*http.Cookie
++			if !tt.noCookie {
++				cookies = append(cookies, cookie)
++			}
++			rec := do(h, http.MethodPost, path, tt.body, cookies...)
++			if rec.Code != tt.wantStatus {
++				t.Fatalf("status %d, want %d, body %s", rec.Code, tt.wantStatus, rec.Body)
++			}
++			if strings.Contains(rec.Body.String(), "relation") {
++				t.Fatalf("response leaks internals: %s", rec.Body)
++			}
++		})
++	}
++}
++
+ func hasSessionCookie(rec *httptest.ResponseRecorder) bool {
+ 	for _, c := range rec.Result().Cookies() {
+ 		if c.Name == authhttp.SessionCookie && c.Value != "" {
+diff --git a/internal/auth/interfaces.go b/internal/auth/interfaces.go
+index 56f703d..f92c2c4 100644
+--- a/internal/auth/interfaces.go
++++ b/internal/auth/interfaces.go
+@@ -15,6 +15,8 @@ type Usecase interface {
+ 	LogIn(ctx context.Context, login, password string) (models.User, models.Session, error)
+ 	LogOut(ctx context.Context, sessionID string) error
+ 	UserBySession(ctx context.Context, sessionID string) (models.User, error)
++	// ChangePassword меняет пароль и завершает все сессии пользователя, кроме currentSessionID.
++	ChangePassword(ctx context.Context, userID int64, currentSessionID, oldPassword, newPassword string) error
+ }
+ 
+ // Repo — хранилище пользователей и сессий. Реализация: repo/postgres.
+@@ -22,6 +24,10 @@ type Repo interface {
+ 	CreateUser(ctx context.Context, login string, passwordHash []byte) (models.User, error)
+ 	UserByLogin(ctx context.Context, login string) (models.User, error)
+ 	UserByID(ctx context.Context, id int64) (models.User, error)
++	// UpdatePassword в одной транзакции заменяет хэш, если он всё ещё равен oldHash,
++	// и удаляет все сессии пользователя, кроме keepSessionID. Если хэш уже другой
++	// или пользователя нет — ErrNotFound.
++	UpdatePassword(ctx context.Context, userID int64, oldHash, newHash []byte, keepSessionID string) error
+ 
+ 	CreateSession(ctx context.Context, s models.Session) error
+ 	SessionByID(ctx context.Context, id string) (models.Session, error)
+@@ -35,6 +41,8 @@ var (
+ 	ErrLoginTaken         = errors.New("login already taken")
+ 	ErrInvalidCredentials = errors.New("invalid login or password")
+ 	ErrNoSession          = errors.New("session not found or expired")
++	ErrWrongPassword      = errors.New("current password is incorrect")
++	ErrSamePassword       = errors.New("new password must differ from the current one")
+ 
+ 	// ErrNotFound возвращает Repo, когда строки нет.
+ 	ErrNotFound = errors.New("not found")
+diff --git a/internal/auth/repo/postgres/repo.go b/internal/auth/repo/postgres/repo.go
+index 3ef0e2f..ca1fade 100644
+--- a/internal/auth/repo/postgres/repo.go
++++ b/internal/auth/repo/postgres/repo.go
+@@ -59,6 +59,33 @@ func (r *Repo) user(ctx context.Context, query string, arg any) (models.User, er
+ 	return u, nil
+ }
+ 
++func (r *Repo) UpdatePassword(ctx context.Context, userID int64, oldHash, newHash []byte, keepSessionID string) error {
++	tx, err := r.pool.Begin(ctx)
++	if err != nil {
++		return fmt.Errorf("begin: %w", err)
++	}
++	defer func() { _ = tx.Rollback(ctx) }() // после Commit — no-op
++
++	tag, err := tx.Exec(ctx,
++		`UPDATE users SET password_hash = $3 WHERE id = $1 AND password_hash = $2`,
++		userID, oldHash, newHash)
++	if err != nil {
++		return fmt.Errorf("update password: %w", err)
++	}
++	if tag.RowsAffected() == 0 {
++		return auth.ErrNotFound
++	}
++	if _, err := tx.Exec(ctx,
++		`DELETE FROM sessions WHERE user_id = $1 AND id <> $2`, userID, keepSessionID,
++	); err != nil {
++		return fmt.Errorf("delete other sessions: %w", err)
++	}
++	if err := tx.Commit(ctx); err != nil {
++		return fmt.Errorf("commit: %w", err)
++	}
++	return nil
++}
++
+ func (r *Repo) CreateSession(ctx context.Context, s models.Session) error {
+ 	_, err := r.pool.Exec(ctx,
+ 		`INSERT INTO sessions (id, user_id, expires_at) VALUES ($1, $2, $3)`,
+diff --git a/internal/auth/repo/postgres/repo_integration_test.go b/internal/auth/repo/postgres/repo_integration_test.go
+index 64ab1d2..9988372 100644
+--- a/internal/auth/repo/postgres/repo_integration_test.go
++++ b/internal/auth/repo/postgres/repo_integration_test.go
+@@ -97,3 +97,56 @@ func TestCreateUserConcurrentSameLogin(t *testing.T) {
+ 		t.Fatalf("ok=%d taken=%d", ok, taken)
+ 	}
+ }
++
++func TestUpdatePassword(t *testing.T) {
++	repo := newRepo(t)
++	ctx := context.Background()
++
++	u, err := repo.CreateUser(ctx, "vasya", []byte("old"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	other, err := repo.CreateUser(ctx, "petya", []byte("hash"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	exp := time.Now().Add(time.Hour)
++	for _, s := range []models.Session{
++		{ID: "current", UserID: u.ID, ExpiresAt: exp},
++		{ID: "stolen", UserID: u.ID, ExpiresAt: exp},
++		{ID: "petya", UserID: other.ID, ExpiresAt: exp},
++	} {
++		if err := repo.CreateSession(ctx, s); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	// Хэш уже не тот (пароль сменили параллельно) — ничего не меняем.
++	if err := repo.UpdatePassword(ctx, u.ID, []byte("stale"), []byte("new"), "current"); !errors.Is(err, auth.ErrNotFound) {
++		t.Fatalf("stale hash: got %v", err)
++	}
++	if _, err := repo.SessionByID(ctx, "stolen"); err != nil {
++		t.Fatalf("failed update must not delete sessions: %v", err)
++	}
++
++	if err := repo.UpdatePassword(ctx, u.ID, []byte("old"), []byte("new"), "current"); err != nil {
++		t.Fatal(err)
++	}
++	got, err := repo.UserByID(ctx, u.ID)
++	if err != nil || string(got.PasswordHash) != "new" {
++		t.Fatalf("user after update: %+v, %v", got, err)
++	}
++	if _, err := repo.SessionByID(ctx, "current"); err != nil {
++		t.Fatalf("current session must survive: %v", err)
++	}
++	if _, err := repo.SessionByID(ctx, "stolen"); !errors.Is(err, auth.ErrNotFound) {
++		t.Fatalf("other session must be deleted: got %v", err)
++	}
++	if _, err := repo.SessionByID(ctx, "petya"); err != nil {
++		t.Fatalf("other user's session must survive: %v", err)
++	}
++
++	if err := repo.UpdatePassword(ctx, 999, []byte("old"), []byte("new"), ""); !errors.Is(err, auth.ErrNotFound) {
++		t.Fatalf("missing user: got %v", err)
++	}
++}
+diff --git a/internal/auth/usecase/usecase.go b/internal/auth/usecase/usecase.go
+index 391e353..96df7ce 100644
+--- a/internal/auth/usecase/usecase.go
++++ b/internal/auth/usecase/usecase.go
+@@ -36,6 +36,10 @@ func validate(login, password string) error {
+ 	if !loginRe.MatchString(login) {
+ 		return auth.ErrInvalidLogin
+ 	}
++	return validatePassword(password)
++}
++
++func validatePassword(password string) error {
+ 	// bcrypt учитывает только первые 72 байта: длиннее — отказ, а не тихая обрезка.
+ 	if len(password) < 8 || len(password) > 72 {
+ 		return auth.ErrInvalidPassword
+@@ -109,6 +113,42 @@ func (u *Usecase) UserBySession(ctx context.Context, sessionID string) (models.U
+ 	return user, nil
+ }
+ 
++// ChangePassword проверяет текущий пароль, сохраняет новый и завершает все остальные
++// сессии пользователя: если пароль утёк, украденные сессии перестают работать.
++// Текущая сессия (с которой пришёл запрос) остаётся живой.
++func (u *Usecase) ChangePassword(ctx context.Context, userID int64, currentSessionID, oldPassword, newPassword string) error {
++	if err := validatePassword(newPassword); err != nil {
++		return err
++	}
++	user, err := u.repo.UserByID(ctx, userID)
++	if errors.Is(err, auth.ErrNotFound) {
++		return auth.ErrNoSession // пользователя удалили, пока шёл запрос
++	}
++	if err != nil {
++		return fmt.Errorf("user by id: %w", err)
++	}
++	if bcrypt.CompareHashAndPassword(user.PasswordHash, []byte(oldPassword)) != nil {
++		return auth.ErrWrongPassword
++	}
++	if oldPassword == newPassword {
++		return auth.ErrSamePassword
++	}
++	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
++	if err != nil {
++		return fmt.Errorf("hash password: %w", err)
++	}
++	// Передаём старый хэш: если пароль успели сменить параллельным запросом,
++	// проверка выше была против устаревшего хэша — такой запрос отклоняем.
++	err = u.repo.UpdatePassword(ctx, userID, user.PasswordHash, hash, currentSessionID)
++	if errors.Is(err, auth.ErrNotFound) {
++		return auth.ErrWrongPassword
++	}
++	if err != nil {
++		return fmt.Errorf("update password: %w", err)
++	}
++	return nil
++}
++
+ func (u *Usecase) newSession(ctx context.Context, userID int64) (models.Session, error) {
+ 	buf := make([]byte, 32)
+ 	if _, err := rand.Read(buf); err != nil {
+diff --git a/internal/auth/usecase/usecase_test.go b/internal/auth/usecase/usecase_test.go
+index b42b2e1..663a4b5 100644
+--- a/internal/auth/usecase/usecase_test.go
++++ b/internal/auth/usecase/usecase_test.go
+@@ -196,3 +196,95 @@ func TestLogOutIgnoresMissingSession(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ }
++
++func TestChangePassword(t *testing.T) {
++	oldHash, _ := bcrypt.GenerateFromPassword([]byte("password1"), bcrypt.MinCost)
++	stored := models.User{ID: 7, Login: "vasya", PasswordHash: oldHash}
++
++	tests := []struct {
++		name    string
++		oldPass string
++		newPass string
++		setup   func(r *mocks.MockRepo)
++		want    error
++	}{
++		{
++			name: "ok", oldPass: "password1", newPass: "password2",
++			setup: func(r *mocks.MockRepo) {
++				r.EXPECT().UserByID(gomock.Any(), int64(7)).Return(stored, nil)
++				r.EXPECT().UpdatePassword(gomock.Any(), int64(7), oldHash, gomock.Any(), "sid").
++					DoAndReturn(func(_ context.Context, _ int64, _, newHash []byte, _ string) error {
++						if bcrypt.CompareHashAndPassword(newHash, []byte("password2")) != nil {
++							t.Fatal("new password must be stored as bcrypt hash")
++						}
++						return nil
++					})
++			},
++		},
++		{
++			// repo не вызывается: gomock упадёт на неожиданном вызове
++			name: "new password too short", oldPass: "password1", newPass: "1234567",
++			setup: func(*mocks.MockRepo) {},
++			want:  auth.ErrInvalidPassword,
++		},
++		{
++			name: "new password over 72 bytes", oldPass: "password1", newPass: string(make([]byte, 73)),
++			setup: func(*mocks.MockRepo) {},
++			want:  auth.ErrInvalidPassword,
++		},
++		{
++			name: "wrong old password", oldPass: "password3", newPass: "password2",
++			setup: func(r *mocks.MockRepo) {
++				r.EXPECT().UserByID(gomock.Any(), int64(7)).Return(stored, nil)
++			},
++			want: auth.ErrWrongPassword,
++		},
++		{
++			name: "same password", oldPass: "password1", newPass: "password1",
++			setup: func(r *mocks.MockRepo) {
++				r.EXPECT().UserByID(gomock.Any(), int64(7)).Return(stored, nil)
++			},
++			want: auth.ErrSamePassword,
++		},
++		{
++			name: "password changed concurrently", oldPass: "password1", newPass: "password2",
++			setup: func(r *mocks.MockRepo) {
++				r.EXPECT().UserByID(gomock.Any(), int64(7)).Return(stored, nil)
++				r.EXPECT().UpdatePassword(gomock.Any(), int64(7), oldHash, gomock.Any(), "sid").Return(auth.ErrNotFound)
++			},
++			want: auth.ErrWrongPassword,
++		},
++		{
++			name: "user deleted", oldPass: "password1", newPass: "password2",
++			setup: func(r *mocks.MockRepo) {
++				r.EXPECT().UserByID(gomock.Any(), int64(7)).Return(models.User{}, auth.ErrNotFound)
++			},
++			want: auth.ErrNoSession,
++		},
++		{
++			name: "db error on read", oldPass: "password1", newPass: "password2",
++			setup: func(r *mocks.MockRepo) {
++				r.EXPECT().UserByID(gomock.Any(), int64(7)).Return(models.User{}, errDB)
++			},
++			want: errDB,
++		},
++		{
++			name: "db error on update", oldPass: "password1", newPass: "password2",
++			setup: func(r *mocks.MockRepo) {
++				r.EXPECT().UserByID(gomock.Any(), int64(7)).Return(stored, nil)
++				r.EXPECT().UpdatePassword(gomock.Any(), int64(7), oldHash, gomock.Any(), "sid").Return(errDB)
++			},
++			want: errDB,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			uc, repo := newUC(t)
++			tt.setup(repo)
++			err := uc.ChangePassword(context.Background(), 7, "sid", tt.oldPass, tt.newPass)
++			if !errors.Is(err, tt.want) {
++				t.Fatalf("got %v, want %v", err, tt.want)
++			}
++		})
++	}
++}

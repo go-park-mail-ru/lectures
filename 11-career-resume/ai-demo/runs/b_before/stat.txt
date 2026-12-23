@@ -1,0 +1,12 @@
+ README.md                                          |   3 +
+ internal/auth/delivery/http/handlers.go            |  37 +++++
+ internal/auth/delivery/http/handlers_test.go       |  97 ++++++++++++
+ internal/auth/interfaces.go                        |  10 ++
+ internal/auth/mocks/mocks.go                       |  28 ++++
+ internal/auth/repo/postgres/repo.go                |  39 +++++
+ .../auth/repo/postgres/repo_integration_test.go    | 174 ++++++++++++++++++++-
+ internal/auth/usecase/usecase.go                   |  41 +++++
+ internal/auth/usecase/usecase_test.go              | 127 +++++++++++++++
+ internal/middleware/middleware.go                  |   6 +-
+ internal/utils/ctxutil/ctxutil.go                  |  11 ++
+ 11 files changed, 570 insertions(+), 3 deletions(-)

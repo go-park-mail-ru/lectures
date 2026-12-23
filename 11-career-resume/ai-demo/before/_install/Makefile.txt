@@ -1,0 +1,16 @@
+.PHONY: run generate test cover
+
+DATABASE_URL ?= postgres://authdemo:authdemo@localhost:5432/authdemo?sslmode=disable
+
+run:
+	DATABASE_URL="$(DATABASE_URL)" go run ./cmd/app
+
+generate:
+	go generate ./...
+
+test:
+	go test ./...
+
+cover:
+	go test -coverprofile=cover.out ./...
+	go tool cover -func=cover.out

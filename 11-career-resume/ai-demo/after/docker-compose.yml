@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: authdemo
+      POSTGRES_PASSWORD: authdemo   # только для локальной разработки
+      POSTGRES_DB: authdemo
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./migrations/000001_init.up.sql:/docker-entrypoint-initdb.d/000001_init.up.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U authdemo"]
+      interval: 2s
+      retries: 15

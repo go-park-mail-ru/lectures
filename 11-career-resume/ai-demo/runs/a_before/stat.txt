@@ -1,0 +1,10 @@
+ README.md                                          |   3 +
+ internal/auth/delivery/http/handlers.go            |  40 ++++++++
+ internal/auth/delivery/http/handlers_test.go       | 102 +++++++++++++++++++++
+ internal/auth/interfaces.go                        |   8 ++
+ internal/auth/mocks/mocks.go                       |  28 ++++++
+ internal/auth/repo/postgres/repo.go                |  27 ++++++
+ .../auth/repo/postgres/repo_integration_test.go    |  53 +++++++++++
+ internal/auth/usecase/usecase.go                   |  40 ++++++++
+ internal/auth/usecase/usecase_test.go              |  92 +++++++++++++++++++
+ 9 files changed, 393 insertions(+)
